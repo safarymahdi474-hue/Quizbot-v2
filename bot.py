@@ -16,12 +16,20 @@ import json
 import logging
 import random
 import datetime
+import difflib
 import requests
 
 from telegram.ext import Application, ContextTypes
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+# فایلی که تاریخچه‌ی سوالات اخیر رو نگه می‌داره تا سوال تکراری ساخته نشه
+HISTORY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "quiz_history.json")
+HISTORY_MAX_SIZE = 400          # حداکثر تعداد رکورد ذخیره‌شده در تاریخچه
+HISTORY_PROMPT_SAMPLE = 20      # چند سوال اخیر در پرامپت به Gemini نشون داده بشه تا تکرار نکنه
+RECENT_GAMES_WINDOW = 25        # این تعداد بازیِ اخیر، تا حد امکان دوباره انتخاب نمی‌شن
+SIMILARITY_THRESHOLD = 0.6      # اگه شباهت متن سوال جدید به یکی از قبلی‌ها از این بیشتر بشه، رد می‌شه
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 CHANNEL_ID = os.environ["CHANNEL_ID"]
@@ -32,48 +40,93 @@ GEMINI_API_URL = (
     f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
 )
 
-TOPICS = [
-    "تاریخچه بازی‌های ویدیویی",
-    "شخصیت‌های معروف بازی‌ها",
-    "کنسول‌های بازی",
-    "بازی‌های استراتژی",
-    "بازی‌های اکشن و ماجراجویی",
-    "بازی‌های نقش‌آفرینی (RPG)",
-    "ورزش‌های الکترونیکی (eSports)",
-    "استودیوها و سازندگان بازی",
-    "بازی‌های موبایل",
-    "بازی‌های ایندی",
-    "موسیقی و صداگذاری بازی‌ها",
-    "بازی‌های چندنفره آنلاین",
-    "رکوردها و اتفاقات عجیب در دنیای بازی",
+# به‌جای اینکه بذاریم خود Gemini آزادانه موضوع/بازی رو انتخاب کنه (که همیشه سراغ چندتا بازی خیلی
+# معروف مثل ماریو/ماینکرفت می‌ره)، هر بار یک بازی مشخص از این استخر بزرگ و متنوع رو به‌صورت رندوم
+# انتخاب می‌کنیم و مجبورش می‌کنیم دقیقاً درباره‌ی همون بازی سوال بسازه. این خودش تکرار رو به‌شدت کم می‌کنه.
+GAMES = [
+    "الدن رینگ", "دارک سولز ۳", "بلادبورن", "سکیرو", "دموع سولز",
+    "فاینال فانتزی ۷", "فاینال فانتزی ۱۴", "کرونو تریگر", "کینگدام هارتز",
+    "متال گیر سالید", "رزیدنت اویل ۴", "سایلنت هیل ۲", "دِد اسپیس",
+    "پرتال ۲", "هاف‌لایف ۲", "هاف‌لایف: الیکس", "بایوشاک", "دیس‌آنرد",
+    "دث استرندینگ", "کنترل", "الکس هازارد", "تایتان‌فال ۲",
+    "زلدا: نفس وحش", "زلدا: اشک‌های پادشاهی", "سوپر ماریو اودیسه",
+    "اسپلاتون ۳", "انیمال کراسینگ: نیو هورایزنز", "پوکمون اسکارلت و وایلت",
+    "فایر امبلم: سه خاندان", "زنوبلید کرانیکلز ۳", "متروید درد",
+    "هالو: کامبت اوالوود", "گیرز آو وار", "فورتزا هورایزن ۵",
+    "مای‌کرافت", "فورتنایت", "پابجی", "اپکس لجندز", "والورانت",
+    "اورواچ ۲", "لیگ آو لجندز", "دوتا ۲", "کانتر-استرایک ۲",
+    "رینبو سیکس سیج", "راکت لیگ", "اگِینگ آس", "فال گایز",
+    "آندرتیل", "کاپ‌هد", "اوری اند د بلایند فارست", "جورنی",
+    "اینساید", "لیمبو", "فایرواچ", "هر چه از ادیت فینچ باقی ماند",
+    "بازگشت اوبرا دین", "دنیای بیرونی", "ساب‌ناتیکا", "نو منز اسکای",
+    "تراریا", "استاردیو ولی", "فکتوریو", "سیویلیزیشن ۶",
+    "ایج آو امپایرز ۲", "استارکرفت ۲", "وارکرفت ۳", "ورلد آو وارکرفت",
+    "بالدرز گیت ۳", "دیوینیتی: اورجینال سین ۲", "ویچر ۳", "سایبرپانک ۲۰۷۷",
+    "رد دد ریدمپشن ۲", "جی‌تی‌ای سن آندریاس", "جی‌تی‌ای ۵",
+    "هالو کینگدام هالو نایت", "دیسکو الیزیوم", "هیدیز", "سلست",
+    "پرسونا ۵", "نی‌یر: اتوماتا", "مانستر هانتر: ورلد",
+    "گوست آو تسوشیما", "اسپایدرمن ۲ (اینسامنیاک)", "جنشین ایمپکت",
+    "هونکای: استار ریل", "کلش رویال", "کلش آو کلنز",
 ]
-DIFFICULTIES = ["easy", "medium", "hard"]
+
+# سطوح سختی - سطح "easy" کلاً حذف شده و "hard" وزن بیشتری داره
+DIFFICULTIES = ["medium", "hard", "hard", "hard"]
+
+DIFFICULTY_EXAMPLES = """نمونه‌ی سوال «بد» (خیلی ساده و رد می‌شود): «سازنده‌ی ماریو کدام شرکت است؟»
+نمونه‌ی سوال «بد» (خیلی ساده و رد می‌شود): «مای‌کرافت در چه ژانری است؟»
+نمونه‌ی سوال «خوب» (سطح مناسب): «در نسخه‌ی اول دارک سولز، نام NPC‌ای که کوره‌ی آهنگری فایراسپارک را نگهبانی می‌کند چیست؟»
+نمونه‌ی سوال «خوب» (سطح مناسب): «موتور بازی‌سازی اختصاصیِ استفاده‌شده در ساخت فاینال فانتزی ۷ ریمیک چه نام دارد؟»"""
 
 # بانک سوال پشتیبان (fallback محلی) برای زمانی که Gemini کلاً در دسترس نباشد
 FALLBACK_QUESTIONS = [
     {
-        "question": "کدام شرکت سازنده‌ی مجموعه بازی «سوپر ماریو» است؟",
-        "options": ["نینتندو", "سونی", "سگا", "اکتیویژن"],
+        "question": "استودیوی سازنده‌ی بازی «الدن رینگ» که با میازاکی همکاری داشت، سازنده‌ی کدام مجموعه‌ی داستانی افسانه‌ای بود؟",
+        "options": ["جورج آر. آر. مارتین برای دنیای بازی", "تالکین برای شخصیت‌ها", "نیل گیمن برای روایت", "استیون کینگ برای فضا"],
         "correct_index": 0,
     },
     {
-        "question": "بازی «مینکرفت» در چه سالی منتشر شد؟",
-        "options": ["۲۰۰۹", "۲۰۱۱", "۲۰۱۳", "۲۰۰۵"],
+        "question": "نسخه‌ی اصلی «فاینال فانتزی ۷» برای اولین بار روی کدام کنسول عرضه شد؟",
+        "options": ["نینتندو ۶۴", "پلی‌استیشن یک", "سگا ساترن", "پلی‌استیشن ۲"],
         "correct_index": 1,
     },
     {
-        "question": "کدام یک از این‌ها یک کنسول بازی نیست؟",
-        "options": ["پلی‌استیشن", "ایکس‌باکس", "دراپ‌باکس", "نینتندو سوییچ"],
+        "question": "کدام استودیو سازنده‌ی مجموعه بازی «دارک سولز» است؟",
+        "options": ["فرام‌سافتور", "کپکام", "اسکوئر اینیکس", "کونامی"],
+        "correct_index": 0,
+    },
+    {
+        "question": "در بازی «پرتال»، نام شرکتی که آزمایش‌ها در آن انجام می‌شود چیست؟",
+        "options": ["ابرتک", "آپرچر ساینس", "بلک مسا", "وستکس"],
+        "correct_index": 1,
+    },
+    {
+        "question": "موتور بازی‌سازی «آنریل انجین» توسط کدام شرکت توسعه داده شده؟",
+        "options": ["اپیک گیمز", "یونیتی تکنولوژیز", "والو", "کرایتک"],
+        "correct_index": 0,
+    },
+    {
+        "question": "شخصیت «سولید اسنیک» قهرمان کدام مجموعه بازی است؟",
+        "options": ["متال گیر", "اسپلینتر سل", "هیتمن", "کال آو دیوتی"],
+        "correct_index": 0,
+    },
+    {
+        "question": "بازی «هالو: کامبت اوالوود» در ابتدا انحصاری کدام کنسول بود؟",
+        "options": ["پلی‌استیشن ۲", "ایکس‌باکس اورجینال", "گیم‌کیوب", "دریم‌کست"],
+        "correct_index": 1,
+    },
+    {
+        "question": "طراح اصلی مجموعه بازی‌های «متال گیر» چه نام دارد؟",
+        "options": ["هیدئو کوجیما", "شیگرو میاموتو", "هیروکازو یاسوهارا", "یوجی هوری"],
+        "correct_index": 0,
+    },
+    {
+        "question": "در بازی «مای‌کرافت»، برای ساخت یک «نتریت اینگات» ابتدا باید کدام ماده را ذوب کرد؟",
+        "options": ["آهن خام", "طلای خام", "قطعه‌ی قدیمی نتریت", "کوارتز"],
         "correct_index": 2,
     },
     {
-        "question": "شخصیت اصلی مجموعه بازی «زلدا» چه نام دارد؟",
-        "options": ["زلدا", "لینک", "گانون", "ایمپا"],
-        "correct_index": 1,
-    },
-    {
-        "question": "کدام بازی پرفروش‌ترین بازی ویدیویی تاریخ محسوب می‌شود؟",
-        "options": ["ماینکرفت", "فورتنایت", "تتریس", "جی‌تی‌ای ۵"],
+        "question": "کدام بازی برنده‌ی عنوان «بازی سال» (GOTY) در مراسم Game Awards سال ۲۰۲۳ شد؟",
+        "options": ["بالدرز گیت ۳", "زلدا: اشک‌های پادشاهی", "اسپایدرمن ۲", "الدن رینگ"],
         "correct_index": 0,
     },
 ]
@@ -81,14 +134,69 @@ FALLBACK_QUESTIONS = [
 _used_fallback_indices = set()
 
 
-def _build_prompt() -> str:
-    topic = random.choice(TOPICS)
+def _load_history() -> list:
+    try:
+        with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            # سازگاری با نسخه‌ی قبلی که فقط رشته ذخیره می‌کرد
+            return [d if isinstance(d, dict) else {"question": d, "game": ""} for d in data]
+    except (FileNotFoundError, json.JSONDecodeError):
+        return []
+
+
+def _save_history(history: list) -> None:
+    try:
+        with open(HISTORY_FILE, "w", encoding="utf-8") as f:
+            json.dump(history[-HISTORY_MAX_SIZE:], f, ensure_ascii=False, indent=2)
+    except OSError as e:
+        logger.warning(f"ذخیره‌ی تاریخچه‌ی سوالات ناموفق بود: {e}")
+
+
+def _is_duplicate(question_text: str, history: list) -> bool:
+    for entry in history:
+        ratio = difflib.SequenceMatcher(None, question_text, entry["question"]).ratio()
+        if ratio >= SIMILARITY_THRESHOLD:
+            return True
+    return False
+
+
+def _pick_game(history: list) -> str:
+    recent_games = {e["game"] for e in history[-RECENT_GAMES_WINDOW:] if e.get("game")}
+    available = [g for g in GAMES if g not in recent_games]
+    if not available:
+        available = GAMES
+    return random.choice(available)
+
+
+def _build_prompt(history: list, game: str) -> str:
     difficulty = random.choice(DIFFICULTIES)
-    return f"""یک سوال کوییز چهارگزینه‌ای درباره‌ی بازی‌های ویدیویی بساز.
-موضوع: {topic}
+
+    recent_sample = random.sample(history, min(len(history), HISTORY_PROMPT_SAMPLE))
+    if recent_sample:
+        recent_block = "\n".join(f"- {e['question']}" for e in recent_sample)
+    else:
+        recent_block = "(تا الان سوالی ثبت نشده)"
+
+    return f"""یک سوال کوییز چهارگزینه‌ای «سخت» درباره‌ی دقیقاً همین بازی بساز: «{game}»
 سطح سختی: {difficulty}
 
-قوانین مهم:
+این سوال باید طوری باشد که فقط کسی که واقعاً این بازی را بازی کرده یا اخبار و جزئیات صنعت گیم را
+پیگیری می‌کند بتواند جوابش را بدهد؛ نه یک طرفدار عادی بازی که فقط اسم بازی را شنیده.
+
+{DIFFICULTY_EXAMPLES}
+
+قوانین محتوایی:
+- سوال باید حتماً درباره‌ی جزئیات خاص «{game}» باشد: مثلاً نام یک شخصیت فرعی، مکانیزم خاص گیم‌پلی،
+  آیتم یا سلاح خاص، اسم مرحله یا منطقه، جزئیات داستانی، تاریخ دقیق انتشار یک نسخه یا DLC، نام
+  کارگردان/استودیوی سازنده، یا رکورد/اتفاق خاص مرتبط با همین بازی.
+- از سوالات کلی و پیش‌پاافتاده درباره‌ی این بازی (مثل ژانر بازی یا ناشرش) پرهیز کن.
+- گزینه‌های غلط باید معقول و نزدیک به موضوع باشند تا حدس زدن آسون نباشد.
+
+سوالات زیر اخیراً در همین کانال پرسیده شده‌اند (چه درباره‌ی این بازی و چه بازی‌های دیگر). سوال جدید
+نباید هیچ‌کدام از این‌ها یا خیلی شبیه به آن‌ها باشد:
+{recent_block}
+
+قوانین قالب‌بندی:
 - سوال و همه‌ی گزینه‌ها باید کاملاً به زبان فارسی روان و صحیح باشند.
 - دقیقاً ۴ گزینه بده که فقط یکی از آن‌ها درست باشد.
 - سوال باید حداکثر ۲۵۰ کاراکتر و هر گزینه حداکثر ۹۰ کاراکتر باشد.
@@ -135,16 +243,25 @@ def _validate_question(q: dict) -> dict:
     }
 
 
-def generate_gaming_quiz(max_attempts: int = 2) -> dict:
-    """با Gemini یک سوال کوییز گیمینگ فارسی می‌سازد. در صورت شکست، از بانک محلی استفاده می‌کند."""
+def generate_gaming_quiz(max_attempts: int = 4) -> dict:
+    """با Gemini یک سوال کوییز گیمینگ فارسی (سخت و غیرتکراری) درباره‌ی یک بازی مشخص می‌سازد.
+    در صورت شکست کامل، از بانک محلی (که خودش هم تکرار رو کم می‌کنه) استفاده می‌کند."""
+    history = _load_history()
     last_error = None
+
     for attempt in range(1, max_attempts + 1):
+        game = _pick_game(history)
         try:
-            raw = _call_gemini(_build_prompt())
-            return _validate_question(raw)
+            raw = _call_gemini(_build_prompt(history, game))
+            quiz = _validate_question(raw)
+            if _is_duplicate(quiz["question"], history):
+                raise ValueError("سوال تولیدشده خیلی شبیه یکی از سوالات قبلی بود")
+            history.append({"question": quiz["question"], "game": game})
+            _save_history(history)
+            return quiz
         except Exception as e:
             last_error = e
-            logger.warning(f"تلاش {attempt} برای تولید سوال با Gemini ناموفق بود: {e}")
+            logger.warning(f"تلاش {attempt} (بازی: {game}) برای تولید سوال با Gemini ناموفق بود: {e}")
 
     logger.error(f"Gemini کاملاً شکست خورد، استفاده از بانک سوال پشتیبان: {last_error}")
     available = [i for i in range(len(FALLBACK_QUESTIONS)) if i not in _used_fallback_indices]
@@ -153,7 +270,10 @@ def generate_gaming_quiz(max_attempts: int = 2) -> dict:
         available = list(range(len(FALLBACK_QUESTIONS)))
     idx = random.choice(available)
     _used_fallback_indices.add(idx)
-    return FALLBACK_QUESTIONS[idx]
+    quiz = FALLBACK_QUESTIONS[idx]
+    history.append({"question": quiz["question"], "game": ""})
+    _save_history(history)
+    return quiz
 
 
 async def post_quiz(context: ContextTypes.DEFAULT_TYPE):
