@@ -31,6 +31,12 @@ HISTORY_PROMPT_SAMPLE = 20      # چند سوال اخیر در پرامپت ب�
 RECENT_GAMES_WINDOW = 25        # این تعداد بازیِ اخیر، تا حد امکان دوباره انتخاب نمی‌شن
 SIMILARITY_THRESHOLD = 0.6      # اگه شباهت متن سوال جدید به یکی از قبلی‌ها از این بیشتر بشه، رد می‌شه
 
+# محدودیت طول برای اینکه سوال حداکثر ۲-۳ خط و قابل‌خوندن بمونه (نه یه پاراگراف طولانی)
+QUESTION_TARGET_CHARS = 130     # طول هدف که توی پرامپت به مدل گفته می‌شه
+QUESTION_HARD_CAP = 170         # اگه سوال از این طولانی‌تر بشه، رد و دوباره تولید می‌شه
+OPTION_TARGET_CHARS = 40        # طول هدف هر گزینه
+OPTION_HARD_CAP = 60            # اگه گزینه از این طولانی‌تر بشه، رد و دوباره تولید می‌شه
+
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 CHANNEL_ID = os.environ["CHANNEL_ID"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
@@ -196,10 +202,12 @@ def _build_prompt(history: list, game: str) -> str:
 نباید هیچ‌کدام از این‌ها یا خیلی شبیه به آن‌ها باشد:
 {recent_block}
 
-قوانین قالب‌بندی:
+قوانین قالب‌بندی (خیلی مهم):
 - سوال و همه‌ی گزینه‌ها باید کاملاً به زبان فارسی روان و صحیح باشند.
 - دقیقاً ۴ گزینه بده که فقط یکی از آن‌ها درست باشد.
-- سوال باید حداکثر ۲۵۰ کاراکتر و هر گزینه حداکثر ۹۰ کاراکتر باشد.
+- سوال باید خیلی کوتاه و مستقیم باشد: حداکثر {QUESTION_TARGET_CHARS} کاراکتر (یعنی حداکثر ۲ تا ۳ خط
+  کوتاه). هیچ زمینه‌سازی یا توضیح اضافه نده؛ مستقیم بپرس.
+- هر گزینه هم باید کوتاه باشد: حداکثر {OPTION_TARGET_CHARS} کاراکتر، فقط خودِ پاسخ، بدون توضیح اضافه.
 - خروجی را فقط و فقط به‌صورت یک آبجکت JSON با این ساختار برگردان، بدون هیچ توضیح اضافه یا Markdown:
 {{"question": "...", "options": ["...", "...", "...", "..."], "correct_index": 0}}
 - correct_index باید عدد صحیح بین ۰ تا ۳ باشد که اندیس گزینه‌ی درست در آرایه‌ی options است.
@@ -235,10 +243,14 @@ def _validate_question(q: dict) -> dict:
         raise ValueError("ساختار سوال دریافتی از Gemini نامعتبر است")
     if any(not o for o in options):
         raise ValueError("یکی از گزینه‌ها خالی است")
+    if len(question) > QUESTION_HARD_CAP:
+        raise ValueError(f"سوال خیلی طولانی است ({len(question)} کاراکتر)")
+    if any(len(o) > OPTION_HARD_CAP for o in options):
+        raise ValueError("یکی از گزینه‌ها خیلی طولانی است")
 
     return {
-        "question": question[:290],
-        "options": [o[:95] for o in options],
+        "question": question,
+        "options": options,
         "correct_index": correct_index,
     }
 
