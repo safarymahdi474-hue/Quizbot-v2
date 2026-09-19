@@ -1,159 +1,164 @@
 """
-ربات کوییز گیمینگ روزانه (نسخه‌ی جدید - تولید سوال با Gemini)
-- هر روز سه بار (۱۱ صبح، ۶ عصر، ۱۰ شب به وقت ایران) یک کوییز گیمینگ فارسی در کانال پست می‌کنه
-- برخلاف نسخه‌ی قبلی، دیگه از OpenTDB سوال نمی‌گیره و ترجمه نمی‌کنه؛ خود Gemini
-  مستقیماً سوال، گزینه‌ها و پاسخ درست رو به فارسی می‌سازه (خروجی JSON ساختاریافته)
+ربات کوییز گیمینگ روزانه (تولید سوال با Gemini)
+
+- هر روز سه بار (۱۱ صبح، ۶ عصر، ۱۰ شب به وقت ایران) یک کوییز گیمینگ فارسی در کانال پست می‌کند.
+- سوال‌ها فقط درباره‌ی ۵۰ بازی مشهور و پرطرفدار دنیا هستند و کوتاه‌اند (حداکثر حدود ۲ خط).
 
 متغیرهای محیطی:
-    BOT_TOKEN        -> توکن ربات از @BotFather
-    CHANNEL_ID       -> آیدی کانال، مثل @mychannel یا -1001234567890
-    GEMINI_API_KEY   -> کلید Gemini API
-    GEMINI_MODEL     -> (اختیاری) پیش‌فرض: gemini-3.1-flash-lite (ارزون‌ترین/جدیدترین مدل فعال)
+    BOT_TOKEN       -> توکن ربات از @BotFather
+    CHANNEL_ID      -> آیدی کانال، مثل @mychannel یا -1001234567890
+    GEMINI_API_KEY  -> کلید Gemini API
+    GEMINI_MODEL    -> (اختیاری) پیش‌فرض: gemini-3.1-flash-lite
+    HISTORY_FILE    -> (اختیاری) مسیر فایل تاریخچه؛ روی هاست‌های موقت مسیر یک Volume بده
+                       مثلاً /data/quiz_history.json
+    ADMIN_CHAT_ID   -> (اختیاری) آیدی عددی چت ادمین برای گرفتن هشدار وقتی Gemini شکست می‌خورد
 """
 
 import os
 import json
+import asyncio
 import logging
 import random
 import datetime
 import difflib
-import requests
 
+import requests
 from telegram.ext import Application, ContextTypes
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# فایلی که تاریخچه‌ی سوالات اخیر رو نگه می‌داره تا سوال تکراری ساخته نشه
-HISTORY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "quiz_history.json")
-HISTORY_MAX_SIZE = 400          # حداکثر تعداد رکورد ذخیره‌شده در تاریخچه
-HISTORY_PROMPT_SAMPLE = 20      # چند سوال اخیر در پرامپت به Gemini نشون داده بشه تا تکرار نکنه
-RECENT_GAMES_WINDOW = 25        # این تعداد بازیِ اخیر، تا حد امکان دوباره انتخاب نمی‌شن
-SIMILARITY_THRESHOLD = 0.6      # اگه شباهت متن سوال جدید به یکی از قبلی‌ها از این بیشتر بشه، رد می‌شه
+# ----------------------------------------------------------------------------
+# تنظیمات
+# ----------------------------------------------------------------------------
 
-# محدودیت طول برای اینکه سوال حداکثر ۲-۳ خط و قابل‌خوندن بمونه (نه یه پاراگراف طولانی)
-QUESTION_TARGET_CHARS = 130     # طول هدف که توی پرامپت به مدل گفته می‌شه
-QUESTION_HARD_CAP = 170         # اگه سوال از این طولانی‌تر بشه، رد و دوباره تولید می‌شه
-OPTION_TARGET_CHARS = 40        # طول هدف هر گزینه
-OPTION_HARD_CAP = 60            # اگه گزینه از این طولانی‌تر بشه، رد و دوباره تولید می‌شه
+HISTORY_FILE = os.environ.get(
+    "HISTORY_FILE",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "quiz_history.json"),
+)
+
+HISTORY_MAX_SIZE = 400          # حداکثر رکورد ذخیره‌شده در تاریخچه
+HISTORY_PROMPT_SAME_GAME = 10   # چند سوال قبلیِ همان بازی به مدل نشان داده شود
+HISTORY_PROMPT_RECENT = 10      # چند سوال اخیر (از هر بازی) به مدل نشان داده شود
+RECENT_GAMES_WINDOW = 25        # این تعداد بازیِ اخیر تا حد امکان دوباره انتخاب نمی‌شوند
+SIMILARITY_THRESHOLD = 0.75     # شباهت بیشتر از این یعنی سوال تکراری است
+
+# سوال حداکثر ~۲ خط روی موبایل؛ گزینه‌ها هم کوتاه
+QUESTION_TARGET_CHARS = 70
+QUESTION_HARD_CAP = 90
+OPTION_TARGET_CHARS = 25
+OPTION_HARD_CAP = 35
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 CHANNEL_ID = os.environ["CHANNEL_ID"]
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
-# توجه: gemini-2.0-flash-lite دیگه در دسترس نیست (بازنشسته شده)، پیش‌فرض جدید ارزون‌تره
+ADMIN_CHAT_ID = os.environ.get("ADMIN_CHAT_ID")
+
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.1-flash-lite")
 GEMINI_API_URL = (
     f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
 )
 
-# به‌جای اینکه بذاریم خود Gemini آزادانه موضوع/بازی رو انتخاب کنه (که همیشه سراغ چندتا بازی خیلی
-# معروف مثل ماریو/ماینکرفت می‌ره)، هر بار یک بازی مشخص از این استخر بزرگ و متنوع رو به‌صورت رندوم
-# انتخاب می‌کنیم و مجبورش می‌کنیم دقیقاً درباره‌ی همون بازی سوال بسازه. این خودش تکرار رو به‌شدت کم می‌کنه.
+# ۵۰ بازی مشهور و پرطرفدار دنیا
 GAMES = [
-    "الدن رینگ", "دارک سولز ۳", "بلادبورن", "سکیرو", "دموع سولز",
-    "فاینال فانتزی ۷", "فاینال فانتزی ۱۴", "کرونو تریگر", "کینگدام هارتز",
-    "متال گیر سالید", "رزیدنت اویل ۴", "سایلنت هیل ۲", "دِد اسپیس",
-    "پرتال ۲", "هاف‌لایف ۲", "هاف‌لایف: الیکس", "بایوشاک", "دیس‌آنرد",
-    "دث استرندینگ", "کنترل", "الکس هازارد", "تایتان‌فال ۲",
-    "زلدا: نفس وحش", "زلدا: اشک‌های پادشاهی", "سوپر ماریو اودیسه",
-    "اسپلاتون ۳", "انیمال کراسینگ: نیو هورایزنز", "پوکمون اسکارلت و وایلت",
-    "فایر امبلم: سه خاندان", "زنوبلید کرانیکلز ۳", "متروید درد",
-    "هالو: کامبت اوالوود", "گیرز آو وار", "فورتزا هورایزن ۵",
-    "مای‌کرافت", "فورتنایت", "پابجی", "اپکس لجندز", "والورانت",
-    "اورواچ ۲", "لیگ آو لجندز", "دوتا ۲", "کانتر-استرایک ۲",
-    "رینبو سیکس سیج", "راکت لیگ", "اگِینگ آس", "فال گایز",
-    "آندرتیل", "کاپ‌هد", "اوری اند د بلایند فارست", "جورنی",
-    "اینساید", "لیمبو", "فایرواچ", "هر چه از ادیت فینچ باقی ماند",
-    "بازگشت اوبرا دین", "دنیای بیرونی", "ساب‌ناتیکا", "نو منز اسکای",
-    "تراریا", "استاردیو ولی", "فکتوریو", "سیویلیزیشن ۶",
-    "ایج آو امپایرز ۲", "استارکرفت ۲", "وارکرفت ۳", "ورلد آو وارکرفت",
-    "بالدرز گیت ۳", "دیوینیتی: اورجینال سین ۲", "ویچر ۳", "سایبرپانک ۲۰۷۷",
-    "رد دد ریدمپشن ۲", "جی‌تی‌ای سن آندریاس", "جی‌تی‌ای ۵",
-    "هالو کینگدام هالو نایت", "دیسکو الیزیوم", "هیدیز", "سلست",
-    "پرسونا ۵", "نی‌یر: اتوماتا", "مانستر هانتر: ورلد",
-    "گوست آو تسوشیما", "اسپایدرمن ۲ (اینسامنیاک)", "جنشین ایمپکت",
-    "هونکای: استار ریل", "کلش رویال", "کلش آو کلنز",
+    "ماینکرافت", "فورتنایت", "پابجی", "کال آو دیوتی", "جی‌تی‌ای ۵",
+    "رد دد ریدمپشن ۲", "ویچر ۳", "سایبرپانک ۲۰۷۷", "الدن رینگ", "دارک سولز",
+    "اسکایریم", "بالدرز گیت ۳", "گاد آو وار", "لست آو آس", "آنچارتد ۴",
+    "اسپایدرمن (اینسامنیاک)", "اسسینز کرید", "فیفا (EA FC)", "فورزا هورایزن ۵", "نید فور اسپید",
+    "کانتر-استرایک ۲", "والورانت", "لیگ آو لجندز", "دوتا ۲", "اورواچ ۲",
+    "اپکس لجندز", "رینبو سیکس سیج", "راکت لیگ", "فال گایز", "اموانگ آس",
+    "تراریا", "جنشین ایمپکت", "زلدا: نفس وحش", "سوپر ماریو", "پوکمون",
+    "انیمال کراسینگ", "هالو", "گیرز آو وار", "رزیدنت اویل ۴", "سایلنت هیل ۲",
+    "متال گیر سالید", "فاینال فانتزی ۷", "پرتال ۲", "هاف‌لایف ۲", "تکن ۸",
+    "مورتال کامبت ۱۱", "استریت فایتر ۶", "سایمز ۴", "استاردیو ولی", "کلش رویال",
 ]
 
-# سطوح سختی - سطح "easy" کلاً حذف شده و "hard" وزن بیشتری داره
-DIFFICULTIES = ["medium", "hard", "hard", "hard"]
+DIFFICULTIES = ["متوسط", "متوسط", "سخت"]
 
-DIFFICULTY_EXAMPLES = """نمونه‌ی سوال «بد» (خیلی ساده و رد می‌شود): «سازنده‌ی ماریو کدام شرکت است؟»
-نمونه‌ی سوال «بد» (خیلی ساده و رد می‌شود): «مای‌کرافت در چه ژانری است؟»
-نمونه‌ی سوال «خوب» (سطح مناسب): «در نسخه‌ی اول دارک سولز، نام NPC‌ای که کوره‌ی آهنگری فایراسپارک را نگهبانی می‌کند چیست؟»
-نمونه‌ی سوال «خوب» (سطح مناسب): «موتور بازی‌سازی اختصاصیِ استفاده‌شده در ساخت فاینال فانتزی ۷ ریمیک چه نام دارد؟»"""
+DIFFICULTY_EXAMPLES = """نمونه‌ی «بد» (ساده و طولانی): «سازنده‌ی ماریو کدام شرکت است؟»
+نمونه‌ی «خوب» (کوتاه): «اولین باس اصلی دارک سولز ۱ چه نام دارد؟»
+نمونه‌ی «خوب» (کوتاه): «در ویچر ۳ نام اسب گرالت چیست؟»"""
 
-# بانک سوال پشتیبان (fallback محلی) برای زمانی که Gemini کلاً در دسترس نباشد
+# بانک سوال پشتیبان برای زمانی که Gemini در دسترس نباشد
 FALLBACK_QUESTIONS = [
     {
-        "question": "استودیوی سازنده‌ی بازی «الدن رینگ» که با میازاکی همکاری داشت، سازنده‌ی کدام مجموعه‌ی داستانی افسانه‌ای بود؟",
-        "options": ["جورج آر. آر. مارتین برای دنیای بازی", "تالکین برای شخصیت‌ها", "نیل گیمن برای روایت", "استیون کینگ برای فضا"],
-        "correct_index": 0,
-    },
-    {
-        "question": "نسخه‌ی اصلی «فاینال فانتزی ۷» برای اولین بار روی کدام کنسول عرضه شد؟",
-        "options": ["نینتندو ۶۴", "پلی‌استیشن یک", "سگا ساترن", "پلی‌استیشن ۲"],
+        "question": "نسخه‌ی اصلی «فاینال فانتزی ۷» اول روی کدام کنسول عرضه شد؟",
+        "options": ["نینتندو ۶۴", "پلی‌استیشن ۱", "سگا ساترن", "پلی‌استیشن ۲"],
         "correct_index": 1,
     },
     {
-        "question": "کدام استودیو سازنده‌ی مجموعه بازی «دارک سولز» است؟",
-        "options": ["فرام‌سافتور", "کپکام", "اسکوئر اینیکس", "کونامی"],
+        "question": "کدام استودیو سازنده‌ی مجموعه‌ی «دارک سولز» است؟",
+        "options": ["فرام‌سافتور", "کپکام", "اسکوئر انیکس", "کونامی"],
         "correct_index": 0,
     },
     {
-        "question": "در بازی «پرتال»، نام شرکتی که آزمایش‌ها در آن انجام می‌شود چیست؟",
+        "question": "در «پرتال»، آزمایش‌ها در کدام شرکت انجام می‌شود؟",
         "options": ["ابرتک", "آپرچر ساینس", "بلک مسا", "وستکس"],
         "correct_index": 1,
     },
     {
-        "question": "موتور بازی‌سازی «آنریل انجین» توسط کدام شرکت توسعه داده شده؟",
-        "options": ["اپیک گیمز", "یونیتی تکنولوژیز", "والو", "کرایتک"],
+        "question": "موتور «آنریل انجین» را کدام شرکت توسعه داده است؟",
+        "options": ["اپیک گیمز", "یونیتی", "والو", "کرایتک"],
         "correct_index": 0,
     },
     {
-        "question": "شخصیت «سولید اسنیک» قهرمان کدام مجموعه بازی است؟",
+        "question": "«سولید اسنیک» قهرمان کدام مجموعه بازی است؟",
         "options": ["متال گیر", "اسپلینتر سل", "هیتمن", "کال آو دیوتی"],
         "correct_index": 0,
     },
     {
-        "question": "بازی «هالو: کامبت اوالوود» در ابتدا انحصاری کدام کنسول بود؟",
+        "question": "«هالو: کامبت اوالوود» ابتدا انحصاری کدام کنسول بود؟",
         "options": ["پلی‌استیشن ۲", "ایکس‌باکس اورجینال", "گیم‌کیوب", "دریم‌کست"],
         "correct_index": 1,
     },
     {
-        "question": "طراح اصلی مجموعه بازی‌های «متال گیر» چه نام دارد؟",
+        "question": "طراح اصلی مجموعه‌ی «متال گیر» کیست؟",
         "options": ["هیدئو کوجیما", "شیگرو میاموتو", "هیروکازو یاسوهارا", "یوجی هوری"],
         "correct_index": 0,
     },
     {
-        "question": "در بازی «مای‌کرافت»، برای ساخت یک «نتریت اینگات» ابتدا باید کدام ماده را ذوب کرد؟",
-        "options": ["آهن خام", "طلای خام", "قطعه‌ی قدیمی نتریت", "کوارتز"],
-        "correct_index": 2,
-    },
-    {
-        "question": "کدام بازی برنده‌ی عنوان «بازی سال» (GOTY) در مراسم Game Awards سال ۲۰۲۳ شد؟",
+        "question": "برنده‌ی بازی سال ۲۰۲۳ در Game Awards کدام بود؟",
         "options": ["بالدرز گیت ۳", "زلدا: اشک‌های پادشاهی", "اسپایدرمن ۲", "الدن رینگ"],
         "correct_index": 0,
+    },
+    {
+        "question": "کدام استودیو بازی «ویچر ۳» را ساخته است؟",
+        "options": ["سی‌دی پراجکت رد", "بتزدا", "بایوور", "یوبی‌سافت"],
+        "correct_index": 0,
+    },
+    {
+        "question": "قهرمان اصلی که بازیکن در مجموعه‌ی «زلدا» کنترل می‌کند کیست؟",
+        "options": ["زلدا", "لینک", "گانون", "ایپونا"],
+        "correct_index": 1,
     },
 ]
 
 _used_fallback_indices = set()
+
+# ----------------------------------------------------------------------------
+# تاریخچه
+# ----------------------------------------------------------------------------
 
 
 def _load_history() -> list:
     try:
         with open(HISTORY_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
-            # سازگاری با نسخه‌ی قبلی که فقط رشته ذخیره می‌کرد
-            return [d if isinstance(d, dict) else {"question": d, "game": ""} for d in data]
+        return [d if isinstance(d, dict) else {"question": d, "game": ""} for d in data]
     except (FileNotFoundError, json.JSONDecodeError):
         return []
 
 
 def _save_history(history: list) -> None:
+    """ذخیره‌ی اتمیک: اول در فایل موقت می‌نویسد و بعد جایگزین می‌کند."""
     try:
-        with open(HISTORY_FILE, "w", encoding="utf-8") as f:
+        folder = os.path.dirname(HISTORY_FILE)
+        if folder:
+            os.makedirs(folder, exist_ok=True)
+        tmp_path = HISTORY_FILE + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(history[-HISTORY_MAX_SIZE:], f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, HISTORY_FILE)
     except OSError as e:
         logger.warning(f"ذخیره‌ی تاریخچه‌ی سوالات ناموفق بود: {e}")
 
@@ -174,43 +179,56 @@ def _pick_game(history: list) -> str:
     return random.choice(available)
 
 
+# ----------------------------------------------------------------------------
+# پرامپت و تماس با Gemini
+# ----------------------------------------------------------------------------
+
+
 def _build_prompt(history: list, game: str) -> str:
     difficulty = random.choice(DIFFICULTIES)
 
-    recent_sample = random.sample(history, min(len(history), HISTORY_PROMPT_SAMPLE))
-    if recent_sample:
-        recent_block = "\n".join(f"- {e['question']}" for e in recent_sample)
+    same_game = [e for e in history if e.get("game") == game][-HISTORY_PROMPT_SAME_GAME:]
+    recent = history[-HISTORY_PROMPT_RECENT:]
+
+    seen = set()
+    shown = []
+    for e in same_game + recent:
+        if e["question"] not in seen:
+            seen.add(e["question"])
+            shown.append(e)
+
+    if shown:
+        recent_block = "\n".join(f"- {e['question']}" for e in shown)
     else:
         recent_block = "(تا الان سوالی ثبت نشده)"
 
-    return f"""یک سوال کوییز چهارگزینه‌ای «سخت» درباره‌ی دقیقاً همین بازی بساز: «{game}»
+    return f"""یک سوال کوییز چهارگزینه‌ای درباره‌ی بازی «{game}» بساز.
+
 سطح سختی: {difficulty}
 
-این سوال باید طوری باشد که فقط کسی که واقعاً این بازی را بازی کرده یا اخبار و جزئیات صنعت گیم را
-پیگیری می‌کند بتواند جوابش را بدهد؛ نه یک طرفدار عادی بازی که فقط اسم بازی را شنیده.
+سوال باید برای کسی که این بازی را واقعاً بازی کرده جالب و قابل‌پاسخ باشد، نه خیلی بدیهی و نه خیلی ریزبینانه.
 
 {DIFFICULTY_EXAMPLES}
 
 قوانین محتوایی:
-- سوال باید حتماً درباره‌ی جزئیات خاص «{game}» باشد: مثلاً نام یک شخصیت فرعی، مکانیزم خاص گیم‌پلی،
-  آیتم یا سلاح خاص، اسم مرحله یا منطقه، جزئیات داستانی، تاریخ دقیق انتشار یک نسخه یا DLC، نام
-  کارگردان/استودیوی سازنده، یا رکورد/اتفاق خاص مرتبط با همین بازی.
-- از سوالات کلی و پیش‌پاافتاده درباره‌ی این بازی (مثل ژانر بازی یا ناشرش) پرهیز کن.
-- گزینه‌های غلط باید معقول و نزدیک به موضوع باشند تا حدس زدن آسون نباشد.
+- سوال باید حتماً درباره‌ی یک جزئیات مشخص از «{game}» باشد (شخصیت، باس، آیتم، مرحله، داستان،
+  تاریخ انتشار، استودیوی سازنده و مانند این‌ها).
+- از سوال‌های کلی مثل ژانر بازی پرهیز کن.
+- فقط سوالی بساز که ۱۰۰٪ مطمئنی جواب درستش چیست؛ اگر مطمئن نیستی، سوال دیگری انتخاب کن.
+- گزینه‌های غلط باید معقول و نزدیک به موضوع باشند.
 
-سوالات زیر اخیراً در همین کانال پرسیده شده‌اند (چه درباره‌ی این بازی و چه بازی‌های دیگر). سوال جدید
-نباید هیچ‌کدام از این‌ها یا خیلی شبیه به آن‌ها باشد:
+سوال‌های زیر اخیراً پرسیده شده‌اند. سوال جدید نباید شبیه هیچ‌کدام باشد:
 {recent_block}
 
 قوانین قالب‌بندی (خیلی مهم):
-- سوال و همه‌ی گزینه‌ها باید کاملاً به زبان فارسی روان و صحیح باشند.
-- دقیقاً ۴ گزینه بده که فقط یکی از آن‌ها درست باشد.
-- سوال باید خیلی کوتاه و مستقیم باشد: حداکثر {QUESTION_TARGET_CHARS} کاراکتر (یعنی حداکثر ۲ تا ۳ خط
-  کوتاه). هیچ زمینه‌سازی یا توضیح اضافه نده؛ مستقیم بپرس.
-- هر گزینه هم باید کوتاه باشد: حداکثر {OPTION_TARGET_CHARS} کاراکتر، فقط خودِ پاسخ، بدون توضیح اضافه.
-- خروجی را فقط و فقط به‌صورت یک آبجکت JSON با این ساختار برگردان، بدون هیچ توضیح اضافه یا Markdown:
+- همه‌چیز به فارسی روان و صحیح باشد.
+- دقیقاً ۴ گزینه بده که فقط یکی درست باشد.
+- سوال فقط یک جمله‌ی کوتاه باشد: حداکثر {QUESTION_TARGET_CHARS} کاراکتر (حدود ۲ خط). بدون مقدمه،
+  بدون توضیح اضافه، بدون پرانتز؛ مستقیم بپرس.
+- هر گزینه فقط خودِ پاسخ باشد: حداکثر {OPTION_TARGET_CHARS} کاراکتر.
+- خروجی را فقط به‌صورت یک آبجکت JSON با این ساختار برگردان، بدون هیچ توضیح یا Markdown:
 {{"question": "...", "options": ["...", "...", "...", "..."], "correct_index": 0}}
-- correct_index باید عدد صحیح بین ۰ تا ۳ باشد که اندیس گزینه‌ی درست در آرایه‌ی options است.
+- correct_index عددی بین ۰ تا ۳ است (اندیس گزینه‌ی درست در options).
 """
 
 
@@ -218,13 +236,14 @@ def _call_gemini(prompt: str) -> dict:
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {
-            "temperature": 1.0,
+            "temperature": 0.6,
             "responseMimeType": "application/json",
         },
     }
+    # کلید در هدر فرستاده می‌شود تا در URL (و در لاگ خطاها) دیده نشود
     resp = requests.post(
         GEMINI_API_URL,
-        params={"key": GEMINI_API_KEY},
+        headers={"x-goog-api-key": GEMINI_API_KEY},
         json=payload,
         timeout=30,
     )
@@ -234,7 +253,10 @@ def _call_gemini(prompt: str) -> dict:
     return json.loads(text)
 
 
-def _validate_question(q: dict) -> dict:
+def _validate_question(q) -> dict:
+    if isinstance(q, list) and q:
+        q = q[0]
+
     question = str(q["question"]).strip()
     options = [str(o).strip() for o in q["options"]]
     correct_index = int(q["correct_index"])
@@ -243,21 +265,35 @@ def _validate_question(q: dict) -> dict:
         raise ValueError("ساختار سوال دریافتی از Gemini نامعتبر است")
     if any(not o for o in options):
         raise ValueError("یکی از گزینه‌ها خالی است")
+    if len(set(options)) != 4:
+        raise ValueError("گزینه‌ها تکراری هستند")
     if len(question) > QUESTION_HARD_CAP:
         raise ValueError(f"سوال خیلی طولانی است ({len(question)} کاراکتر)")
     if any(len(o) > OPTION_HARD_CAP for o in options):
         raise ValueError("یکی از گزینه‌ها خیلی طولانی است")
 
+    return _shuffled({"question": question, "options": options, "correct_index": correct_index})
+
+
+def _shuffled(quiz: dict) -> dict:
+    """گزینه‌ها را جابه‌جا می‌کند و اندیس جواب درست را به‌روز می‌کند."""
+    options = list(quiz["options"])
+    correct = options[quiz["correct_index"]]
+    random.shuffle(options)
     return {
-        "question": question,
+        "question": quiz["question"],
         "options": options,
-        "correct_index": correct_index,
+        "correct_index": options.index(correct),
     }
 
 
-def generate_gaming_quiz(max_attempts: int = 4) -> dict:
-    """با Gemini یک سوال کوییز گیمینگ فارسی (سخت و غیرتکراری) درباره‌ی یک بازی مشخص می‌سازد.
-    در صورت شکست کامل، از بانک محلی (که خودش هم تکرار رو کم می‌کنه) استفاده می‌کند."""
+# ----------------------------------------------------------------------------
+# تولید کوییز
+# ----------------------------------------------------------------------------
+
+
+def generate_gaming_quiz(max_attempts: int = 4):
+    """برمی‌گرداند: (quiz, used_fallback, last_error)"""
     history = _load_history()
     last_error = None
 
@@ -268,57 +304,80 @@ def generate_gaming_quiz(max_attempts: int = 4) -> dict:
             quiz = _validate_question(raw)
             if _is_duplicate(quiz["question"], history):
                 raise ValueError("سوال تولیدشده خیلی شبیه یکی از سوالات قبلی بود")
+
             history.append({"question": quiz["question"], "game": game})
             _save_history(history)
-            return quiz
+            return quiz, False, None
         except Exception as e:
             last_error = e
-            logger.warning(f"تلاش {attempt} (بازی: {game}) برای تولید سوال با Gemini ناموفق بود: {e}")
+            logger.warning(f"تلاش {attempt} (بازی: {game}) ناموفق بود: {e}")
 
-    logger.error(f"Gemini کاملاً شکست خورد، استفاده از بانک سوال پشتیبان: {last_error}")
+    logger.error(f"Gemini کاملاً شکست خورد، استفاده از بانک پشتیبان: {last_error}")
+
     available = [i for i in range(len(FALLBACK_QUESTIONS)) if i not in _used_fallback_indices]
     if not available:
         _used_fallback_indices.clear()
         available = list(range(len(FALLBACK_QUESTIONS)))
+
     idx = random.choice(available)
     _used_fallback_indices.add(idx)
-    quiz = FALLBACK_QUESTIONS[idx]
+    quiz = _shuffled(FALLBACK_QUESTIONS[idx])
+
     history.append({"question": quiz["question"], "game": ""})
     _save_history(history)
-    return quiz
+    return quiz, True, str(last_error)
+
+
+# ----------------------------------------------------------------------------
+# ربات
+# ----------------------------------------------------------------------------
 
 
 async def post_quiz(context: ContextTypes.DEFAULT_TYPE):
-    """یک کوییز گیمینگ فارسی تولیدشده توسط Gemini در کانال پست می‌کند."""
+    """یک کوییز گیمینگ در کانال پست می‌کند."""
     try:
-        quiz = generate_gaming_quiz()
+        # تماس شبکه در thread جدا اجرا می‌شود تا ربات بلاک نشود
+        quiz, used_fallback, error = await asyncio.to_thread(generate_gaming_quiz)
     except Exception as e:
         logger.error(f"خطای غیرمنتظره در ساخت کوییز: {e}")
         return
 
     await context.bot.send_poll(
         chat_id=CHANNEL_ID,
-        question=f"🎮 کوییز گیمینگ: {quiz['question']}",
+        question=f"🎮 {quiz['question']}",
         options=quiz["options"],
         type="quiz",
         correct_option_id=quiz["correct_index"],
         is_anonymous=True,
     )
 
+    if used_fallback and ADMIN_CHAT_ID:
+        try:
+            await context.bot.send_message(
+                chat_id=ADMIN_CHAT_ID,
+                text=f"⚠️ Gemini شکست خورد و از بانک پشتیبان استفاده شد:\n{(error or '')[:300]}",
+            )
+        except Exception as e:
+            logger.warning(f"ارسال هشدار به ادمین ناموفق بود: {e}")
+
+
+async def on_error(update, context: ContextTypes.DEFAULT_TYPE):
+    logger.error("خطا در ربات:", exc_info=context.error)
+
 
 def main():
     application = Application.builder().token(BOT_TOKEN).build()
-
+    application.add_error_handler(on_error)
     job_queue = application.job_queue
 
-    # ۱۱:۰۰ صبح ایران = 7:30 UTC
-    job_queue.run_daily(post_quiz, time=datetime.time(hour=7, minute=30), name="quiz_morning")
-    # ۶:۰۰ عصر ایران = 14:30 UTC
-    job_queue.run_daily(post_quiz, time=datetime.time(hour=14, minute=30), name="quiz_evening")
-    # ۱۰:۰۰ شب ایران = 18:30 UTC
-    job_queue.run_daily(post_quiz, time=datetime.time(hour=18, minute=30), name="quiz_night")
+    # ایران از سال ۱۴۰۱ ساعت تابستانی ندارد، پس ثابت UTC+3:30 است
+    iran_tz = datetime.timezone(datetime.timedelta(hours=3, minutes=30))
 
-    application.run_polling()
+    job_queue.run_daily(post_quiz, time=datetime.time(hour=11, minute=0, tzinfo=iran_tz), name="quiz_morning")
+    job_queue.run_daily(post_quiz, time=datetime.time(hour=18, minute=0, tzinfo=iran_tz), name="quiz_evening")
+    job_queue.run_daily(post_quiz, time=datetime.time(hour=22, minute=0, tzinfo=iran_tz), name="quiz_night")
+
+    application.run_polling(drop_pending_updates=True)
 
 
 if __name__ == "__main__":
